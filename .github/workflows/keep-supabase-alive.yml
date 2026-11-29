@@ -6,6 +6,9 @@ on:
     - cron: '0 6,18 * * *'
   workflow_dispatch: # Allows manual trigger anytime from GitHub Actions tab
 
+permissions:
+  contents: read
+
 jobs:
   ping-supabase:
     runs-on: ubuntu-latest
@@ -37,12 +40,16 @@ jobs:
           import pg8000.native
 
           print("=" * 60)
-          print("SENCEO - SUPABASE VERITABANI VE REST AKTIFLIK ZAMANLAYICISI")
+          print("SENCEO (v0.21) - SUPABASE VERITABANI VE REST AKTIFLIK ZAMANLAYICISI")
           print(f"Calisma Zamani (UTC): {datetime.datetime.now(datetime.timezone.utc).isoformat()}")
           print("=" * 60)
 
-          db_url = os.environ.get("SUPABASE_DB_URL", "postgresql://postgres.kypzuqnksnlinkfuxvnl:senceomdasenceom@aws-0-ap-northeast-1.pooler.supabase.com:6543/postgres")
-          project_url = os.environ.get("SUPABASE_PROJECT_URL", "https://kypzuqnksnlinkfuxvnl.supabase.co")
+          db_url = os.environ.get("SUPABASE_DB_URL", "").strip()
+          project_url = os.environ.get("SUPABASE_PROJECT_URL", "https://kypzuqnksnlinkfuxvnl.supabase.co").strip()
+
+          if not db_url:
+              print("HATA: SUPABASE_DB_URL GitHub Actions gizli degiskeni (secret) tanimli degil!")
+              sys.exit(1)
 
           # 1. PARSE DATABASE CONNECTION
           parsed = urllib.parse.urlparse(db_url)
@@ -69,15 +76,24 @@ jobs:
               db_now = res[0][0]
               print(f"  A. SELECT Sorgusu: Sunucu Zamani = {db_now}")
 
-              # Operation B: Scan application tables (Generates table read IOPS)
+              # Operation B: Scan application tables & verify RLS stays enabled
               for tbl in ['profiles', 'senceo_rooms', 'match_history', 'senceo_keepalive']:
                   try:
                       cnt = con.run(f"SELECT COUNT(*) FROM public.{tbl}")
-                      print(f"  B. Tablo public.{tbl} kayit sayisi: {cnt[0][0]}")
+                      rls_row = con.run(
+                          "SELECT c.relrowsecurity FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = :t",
+                          t=tbl
+                      )
+                      rls_on = bool(rls_row and rls_row[0][0])
+                      if not rls_on:
+                          con.run(f"ALTER TABLE public.{tbl} ENABLE ROW LEVEL SECURITY;")
+                          con.run(f"REVOKE ALL PRIVILEGES ON TABLE public.{tbl} FROM PUBLIC, anon, authenticated;")
+                          print(f"  [GUVENLIK] public.{tbl} icin RLS yeniden aktif edildi!")
+                      print(f"  B. Tablo public.{tbl} kayit sayisi: {cnt[0][0]} | RLS: {'AKTIF' if rls_on else 'YENIDEN ACILDI'}")
                   except Exception as te:
                       print(f"  B. Tablo {tbl} kontrol: {te}")
 
-              # Operation C: INSERT active heartbeat record
+              # Operation C: Ensure senceo_keepalive exists with RLS enforced and insert active heartbeat
               con.run("""
                   CREATE TABLE IF NOT EXISTS public.senceo_keepalive (
                       id BIGSERIAL PRIMARY KEY,
@@ -86,11 +102,13 @@ jobs:
                       pinged_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                   )
               """)
+              con.run("ALTER TABLE public.senceo_keepalive ENABLE ROW LEVEL SECURITY;")
+              con.run("REVOKE ALL PRIVILEGES ON TABLE public.senceo_keepalive FROM PUBLIC, anon, authenticated;")
               con.run("""
                   INSERT INTO public.senceo_keepalive (source, details)
-                  VALUES ('github-actions-daily', '{"cron": "0 6,18 * * *", "runner": "ubuntu-latest"}'::jsonb)
+                  VALUES ('github-actions-daily', '{"cron": "0 6,18 * * *", "runner": "ubuntu-latest", "rls": true}'::jsonb)
               """)
-              print("  C. Ping kaydi senceo_keepalive tablosuna INSERT edildi.")
+              print("  C. Ping kaydi senceo_keepalive tablosuna INSERT edildi (RLS korumali).")
 
               # Operation D: UPDATE record to trigger write modification
               con.run("""
@@ -104,7 +122,7 @@ jobs:
               try:
                   con.run("DELETE FROM public.senceo_keepalive WHERE pinged_at < NOW() - INTERVAL '30 days'")
                   print("  E. 30 gunden eski loglar temizlendi (DELETE maintenance).")
-              except Exception as de:
+              except Exception:
                   pass
 
               # Operation F: Read total keepalive count
@@ -120,9 +138,9 @@ jobs:
           # 2. PING SUPABASE REST API
           print(f"\n2. Supabase REST API Ping Atiliyor ({project_url}/rest/v1/)...")
           try:
-              req = urllib.request.Request(f"{project_url}/rest/v1/", headers={"User-Agent": "senceo-github-actions-keepalive"})
+              req = urllib.request.Request(f"{project_url}/rest/v1/", headers={"User-Agent": "senceo-github-actions-keepalive/v0.21"})
               try:
-                  with urllib.request.urlopen(req) as resp:
+                  with urllib.request.urlopen(req, timeout=10) as resp:
                       print(f"  REST API Yaniti: HTTP {resp.status}")
               except urllib.error.HTTPError as he:
                   print(f"  REST API Gateway Aktif (HTTP {he.code})")
@@ -132,7 +150,7 @@ jobs:
           # 3. PING LIVE VERCEL CRON-PING ENDPOINT
           print("\n3. Canli Vercel Ping Uc Noktasi Tetikleniyor (https://senceo-emirhanusimp.vercel.app/api/cron-ping)...")
           try:
-              v_req = urllib.request.Request("https://senceo-emirhanusimp.vercel.app/api/cron-ping", headers={"User-Agent": "senceo-github-actions-keepalive"})
+              v_req = urllib.request.Request("https://senceo-emirhanusimp.vercel.app/api/cron-ping", headers={"User-Agent": "senceo-github-actions-keepalive/v0.21"})
               with urllib.request.urlopen(v_req, timeout=10) as v_resp:
                   v_data = v_resp.read().decode('utf-8')
                   print(f"  Vercel Ping Yaniti (HTTP {v_resp.status}): {v_data}")
@@ -140,6 +158,6 @@ jobs:
               print(f"  Vercel endpoint cagrisi notu: {e}")
 
           print("\n" + "=" * 60)
-          print("SUPABASE GUNLUK AKTIFLIK DONGUSU BASARIYLA TAMAMLANDI!")
+          print("SUPABASE GUNLUK AKTIFLIK + RLS KONTROL DONGUSU TAMAMLANDI!")
           print("=" * 60)
           EOF

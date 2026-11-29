@@ -1,11 +1,13 @@
 -- ============================================================================
--- SENCEO (v0.03) — SUPABASE TAM VERİTABANI KURULUM VE RLS İZİN KODU
+-- SENCEO (v0.21) — SUPABASE SERTLEŞTİRİLMİŞ VERİTABANI KURULUM VE RLS KODU
 -- ============================================================================
--- KULLANIM TALİMATI:
--- 1. https://supabase.com/dashboard/project/kypzuqnksnlinkfuxvnl adresine gidin.
--- 2. Sol menüden "SQL Editor" sekmesine tıklayın ve "+ New query" butonuna basın.
--- 3. Bu dosyadaki tüm SQL kodunu kopyalayıp editöre yapıştırın ve sağ alttaki
---    yeşil "Run" (Çalıştır) butonuna tıklayın.
+-- GÜVENLİK MİMARİSİ:
+-- 1. Tüm public tablolarında Row-Level Security (RLS) ZORUNLU OLARAK AÇIKTIR.
+-- 2. anon / authenticated / PUBLIC rollerinin doğrudan PostgREST tablo ve
+--    sequence erişimleri TAMAMEN KALDIRILMIŞTIR (Zero Public Exposure).
+-- 3. Yalnızca sunucu tarafı yetkili roller (postgres & service_role) erişebilir.
+-- 4. Gelecekte public şemasına eklenecek yeni tablo/sequence nesneleri de
+--    varsayılan olarak anon/authenticated rollerine kapalı oluşturulur.
 -- ============================================================================
 
 -- 1. OYUNCU PROFİLLERİ VE XP / LEVEL TABLOSU (profiles)
@@ -28,7 +30,7 @@ CREATE TABLE IF NOT EXISTS public.profiles (
 -- 2. CANLI OYUN ODALARI, KLASİK THE TEST DÜELLOLARI VE TAKIM ODALARI (senceo_rooms)
 CREATE TABLE IF NOT EXISTS public.senceo_rooms (
   code TEXT PRIMARY KEY,
-  room_type TEXT DEFAULT 'classic', -- 'classic' (The Test) veya 'live_arena' (1v1, 2v2, 3v3, 4v4, 5v5, ffa)
+  room_type TEXT DEFAULT 'classic',
   arena_format TEXT DEFAULT '1v1',
   status TEXT DEFAULT 'waiting_p2',
   current_round INTEGER DEFAULT 1,
@@ -62,40 +64,87 @@ CREATE TABLE IF NOT EXISTS public.match_history (
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
+-- 4. SUPABASE AKTİFLİK KALP ATIŞI TABLOSU (senceo_keepalive)
+CREATE TABLE IF NOT EXISTS public.senceo_keepalive (
+  id BIGSERIAL PRIMARY KEY,
+  source TEXT NOT NULL DEFAULT 'github-actions',
+  details JSONB DEFAULT '{}'::jsonb,
+  pinged_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 -- ============================================================================
--- ÇOK ÖNEMLİ: TEK PUBLIC / ANON API KEY İLE OKUMA / YAZMA / GÜNCELLEME
--- YAPILABİLMESİ İÇİN ROW LEVEL SECURITY (RLS) POLİTİKALARI
+-- ZORUNLU ROW-LEVEL SECURITY (RLS) VE EN AZ YETKİ (LEAST PRIVILEGE) KILIDI
 -- ============================================================================
 
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.senceo_rooms ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.match_history ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.senceo_keepalive ENABLE ROW LEVEL SECURITY;
 
+-- Eski herkese açık (güvensiz) politikaları temizle
 DROP POLICY IF EXISTS "Public Full Access on profiles" ON public.profiles;
-CREATE POLICY "Public Full Access on profiles"
-  ON public.profiles
-  FOR ALL
-  TO public, anon, authenticated
-  USING (true)
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "Public Full Access on senceo_rooms" ON public.senceo_rooms;
-CREATE POLICY "Public Full Access on senceo_rooms"
-  ON public.senceo_rooms
-  FOR ALL
-  TO public, anon, authenticated
-  USING (true)
-  WITH CHECK (true);
-
 DROP POLICY IF EXISTS "Public Full Access on match_history" ON public.match_history;
-CREATE POLICY "Public Full Access on match_history"
-  ON public.match_history
-  FOR ALL
-  TO public, anon, authenticated
-  USING (true)
-  WITH CHECK (true);
+DROP POLICY IF EXISTS "Public Full Access on senceo_keepalive" ON public.senceo_keepalive;
 
--- Anon ve Authenticated rollere tam tablo yetkisi ver
-GRANT ALL ON TABLE public.profiles TO anon, authenticated, service_role;
-GRANT ALL ON TABLE public.senceo_rooms TO anon, authenticated, service_role;
-GRANT ALL ON TABLE public.match_history TO anon, authenticated, service_role;
+-- Sadece sunucu tarafı service_role politikaları (RLS InitPlan optimize edilmiş)
+DROP POLICY IF EXISTS "service_role_only_profiles" ON public.profiles;
+CREATE POLICY "service_role_only_profiles"
+  ON public.profiles
+  AS PERMISSIVE
+  FOR ALL
+  TO service_role
+  USING ((SELECT auth.role()) = 'service_role')
+  WITH CHECK ((SELECT auth.role()) = 'service_role');
+
+DROP POLICY IF EXISTS "service_role_only_senceo_rooms" ON public.senceo_rooms;
+CREATE POLICY "service_role_only_senceo_rooms"
+  ON public.senceo_rooms
+  AS PERMISSIVE
+  FOR ALL
+  TO service_role
+  USING ((SELECT auth.role()) = 'service_role')
+  WITH CHECK ((SELECT auth.role()) = 'service_role');
+
+DROP POLICY IF EXISTS "service_role_only_match_history" ON public.match_history;
+CREATE POLICY "service_role_only_match_history"
+  ON public.match_history
+  AS PERMISSIVE
+  FOR ALL
+  TO service_role
+  USING ((SELECT auth.role()) = 'service_role')
+  WITH CHECK ((SELECT auth.role()) = 'service_role');
+
+DROP POLICY IF EXISTS "service_role_only_senceo_keepalive" ON public.senceo_keepalive;
+CREATE POLICY "service_role_only_senceo_keepalive"
+  ON public.senceo_keepalive
+  AS PERMISSIVE
+  FOR ALL
+  TO service_role
+  USING ((SELECT auth.role()) = 'service_role')
+  WITH CHECK ((SELECT auth.role()) = 'service_role');
+
+-- PUBLIC, anon ve authenticated rollerinden tüm tablo/sequence yetkilerini geri al
+REVOKE ALL PRIVILEGES ON TABLE public.profiles FROM PUBLIC, anon, authenticated;
+REVOKE ALL PRIVILEGES ON TABLE public.senceo_rooms FROM PUBLIC, anon, authenticated;
+REVOKE ALL PRIVILEGES ON TABLE public.match_history FROM PUBLIC, anon, authenticated;
+REVOKE ALL PRIVILEGES ON TABLE public.senceo_keepalive FROM PUBLIC, anon, authenticated;
+REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC, anon, authenticated;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC, anon, authenticated;
+
+-- Yalnızca yetkili sunucu rollerine erişim bırak
+GRANT ALL PRIVILEGES ON TABLE public.profiles TO postgres, service_role;
+GRANT ALL PRIVILEGES ON TABLE public.senceo_rooms TO postgres, service_role;
+GRANT ALL PRIVILEGES ON TABLE public.match_history TO postgres, service_role;
+GRANT ALL PRIVILEGES ON TABLE public.senceo_keepalive TO postgres, service_role;
+GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO postgres, service_role;
+
+-- Gelecekte oluşturulacak tabloların varsayılan olarak kamuya açılmasını engelle
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM PUBLIC, anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO postgres, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO postgres, service_role;
+
+-- PostgREST şema önbelleğini anında yenile
+NOTIFY pgrst, 'reload schema';

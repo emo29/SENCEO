@@ -1,26 +1,84 @@
-// Vercel Serverless Function (/api/rooms) — v0.11
-// Varsayılan Supabase: https://kypzuqnksnlinkfuxvnl.supabase.co
-// Özellikler (v0.11):
+// Vercel Serverless Function (/api/rooms) — v0.21
+// Varsayılan Supabase: https://kypzuqnksnlinkfuxvnl.supabase.co (RLS & Zero Public Exposure korumalı)
+// Özellikler (v0.21 Güvenlik Sertleştirme):
 // 1. 409 Conflict korumalı (Optimistic Retry) Bulut JSON Okuma/Yazma
 // 2. Çift Yönlü Arkadaşlık Bağı İstekleri (send_friend_request, respond_friend_request)
 // 3. Gerçek Zamanlı Bildirim Merkezi & Hatırlatma (send_nudge, clear_notifications, set_slide_watch_status)
-// 4. Canlı Oda Lobi Tam Senkronizasyonu:
-//    - join_live_lobby (Eski odadan otomatik çıkarma + Tek Kurucu garantisi)
-//    - leave_live_lobby (Kurucu çıkarsa odadaki rastgele birine veya kalan son kişiye otomatik kuruculuk devri!)
-//    - update_live_lobby (Sadece Kurucu)
-//    - switch_live_team (Mavi / Kırmızı / Ortak Lobi geçişi)
-//    - manage_live_participant (Kuruculuğu Devret — asla 2 kurucu olmaz, Odadan At, İlk Başlayan Ata)
-//    - start_live_match & submit_live_step (Gerçek zamanlı 3 aşamalı: Answering -> Guessing -> Reveal + 1.5sn Balon + Sıra Değişimi)
-// 5. Aktif Düello Silme / Terk Etme (forfeit_or_delete_room) -> Rakibe %10 eşit olasılıklı 10 kaçış mesajı!
+// 4. Canlı Oda Lobi Tam Senkronizasyonu (1v1..5v5 & FFA)
+// 5. Aktif Düello Silme / Terk Etme (forfeit_or_delete_room) -> Rakibe %10 eşit olasılıklı 10 kaçış mesajı
 // 6. Misafir Üyeliğini Şifreyle Koruma & İsim Kilidi (set_guest_password, login_guest_password, check_username_lock)
+// 7. v0.21 Güvenlik: Sıfır gömülü gizli anahtar, SSRF korumalı sabit Supabase URL, CORS allowlist, timing-safe admin auth, XSS/PII sızıntı koruması
 
 import crypto from "crypto";
 
 const DEFAULT_SUPABASE_URL = "https://kypzuqnksnlinkfuxvnl.supabase.co";
+const ALLOWED_SUPABASE_HOST = "kypzuqnksnlinkfuxvnl.supabase.co";
 const GH_TOKEN = process.env.GH_TOKEN || "";
 const GH_REPO = process.env.GH_REPO || "emo29/senceo";
 const GH_BRANCH = "rooms-db";
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function isAllowedSenceoOrigin(origin) {
+  if (!origin || typeof origin !== "string") return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === "https:") {
+      if (u.hostname === "senceo.vercel.app" || /^senceo-[a-z0-9-]+\.vercel\.app$/i.test(u.hostname)) {
+        return true;
+      }
+    }
+    if (u.protocol === "http:" && (u.hostname === "localhost" || u.hostname === "127.0.0.1")) {
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function getSafeSupabaseUrl() {
+  const candidate = String(process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).trim().replace(/\/$/, "");
+  try {
+    const u = new URL(candidate);
+    if (u.protocol === "https:" && u.hostname === ALLOWED_SUPABASE_HOST) {
+      return u.origin;
+    }
+  } catch (e) {}
+  return DEFAULT_SUPABASE_URL;
+}
+
+function safeTimingEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const hashA = crypto.createHash("sha256").update(a, "utf8").digest();
+  const hashB = crypto.createHash("sha256").update(b, "utf8").digest();
+  return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function sanitizePublicLeaderboardPlayer(item) {
+  if (!item || !item.friendCode) return null;
+  return {
+    friendCode: String(item.friendCode).toUpperCase(),
+    username: sanitizeShowcaseUsername(item.username),
+    avatar: item.avatar || "😎",
+    level: Math.max(1, Number(item.level) || 1),
+    xp: Math.max(0, Number(item.xp) || 0),
+    gamesPlayed: Math.max(0, Number(item.gamesPlayed) || 0),
+    questionsCorrect: Math.max(0, Number(item.questionsCorrect) || 0),
+    provider: item.provider || "guest",
+    isPermanentMember: Boolean(item.isPermanentMember),
+    passwordProtected: Boolean(item.passwordProtected || item.isPasswordProtected),
+    isSampleShowcase: Boolean(item.isSampleShowcase),
+    lastXpActivityAt: Number(item.lastXpActivityAt) || null,
+    updatedAt: item.updatedAt || null
+  };
+}
 
 // Apple Sign In (iCloud) ES256 Client Secret JWT Üretici (.p8 Private Key ile)
 function generateAppleClientSecretJwt(teamId, clientId, keyId, privateKeyPem) {
@@ -46,7 +104,13 @@ function generateAppleClientSecretJwt(teamId, clientId, keyId, privateKeyPem) {
   return `${signingInput}.${signature}`;
 }
 
-function buildOAuthSuccessPopupHtml(provider, email, displayName, picture, safeFriend) {
+function buildOAuthSuccessPopupHtml(provider, email, displayName, picture, safeFriend, requestedOrigin = "") {
+  const safeProvider = escapeHtml(provider);
+  const safeDisplayName = escapeHtml(displayName);
+  const safeEmail = escapeHtml(email);
+  const targetOrigin = isAllowedSenceoOrigin(requestedOrigin)
+    ? requestedOrigin
+    : "https://senceo-emirhanusimp.vercel.app";
   const payloadJson = JSON.stringify({
     type: "SENCEO_OAUTH_SUCCESS",
     provider,
@@ -54,24 +118,26 @@ function buildOAuthSuccessPopupHtml(provider, email, displayName, picture, safeF
     name: displayName,
     picture: picture || "",
     friend: safeFriend
-  });
+  }).replace(/</g, "\\u003c");
+  const targetOriginJson = JSON.stringify(targetOrigin);
   return `<!DOCTYPE html>
 <html lang="tr">
-<head><meta charset="utf-8" /><title>${provider} Girişi Başarılı — senceo</title></head>
+<head><meta charset="utf-8" /><title>${safeProvider} Girişi Başarılı — senceo</title></head>
 <body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0f172a;color:#fff;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;text-align:center;">
   <div style="padding:28px;border-radius:20px;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.15);max-width:380px;">
     <div style="font-size:42px;margin-bottom:10px;">✅</div>
-    <h2 style="margin:0 0 8px;font-size:18px;">${provider} Hesabın Doğrulandı!</h2>
-    <p style="margin:0;font-size:13px;color:#94a3b8;">${displayName} (${email}) olarak senceo'ya bağlandın. Pencere kapanıyor...</p>
+    <h2 style="margin:0 0 8px;font-size:18px;">${safeProvider} Hesabın Doğrulandı!</h2>
+    <p style="margin:0;font-size:13px;color:#94a3b8;">${safeDisplayName} (${safeEmail}) olarak senceo'ya bağlandın. Pencere kapanıyor...</p>
   </div>
   <script>
     (function() {
       var msg = ${payloadJson};
+      var targetOrigin = ${targetOriginJson};
       try {
         localStorage.setItem('senceo_google_oauth_result', JSON.stringify(msg));
       } catch (e) {}
       if (window.opener && !window.opener.closed) {
-        try { window.opener.postMessage(msg, '*'); } catch (e) {}
+        try { window.opener.postMessage(msg, targetOrigin); } catch (e) {}
         setTimeout(function() { window.close(); }, 300);
       } else {
         window.location.href = '/';
@@ -886,44 +952,34 @@ async function saveRoomToCloud(roomCode, roomObj) {
 }
 
 export default async function handler(req, res) {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  const reqOrigin = String(req.headers.origin || "").trim();
+  if (reqOrigin && isAllowedSenceoOrigin(reqOrigin)) {
+    res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+    res.setHeader("Vary", "Origin");
+  }
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-Supabase-Url, X-Supabase-Key");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  res.setHeader("Referrer-Policy", "no-referrer");
 
   if (req.method === "OPTIONS") {
     return res.status(200).end();
   }
 
-  const sbUrl = (req.headers["x-supabase-url"] || process.env.SUPABASE_URL || DEFAULT_SUPABASE_URL).replace(/\/$/, "");
-  const sbKey = req.headers["x-supabase-key"] || process.env.SUPABASE_ANON_KEY || process.env.SUPABASE_KEY || "";
+  // SSRF koruması: İstemciden gelen X-Supabase-Url / X-Supabase-Key başlıkları asla güvenilmez, sabit sunucu yapılandırması kullanılır.
+  const sbUrl = getSafeSupabaseUrl();
+  const sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || "";
 
   try {
-    const GOOGLE_CLIENT_ID =
-      process.env.GOOGLE_CLIENT_ID ||
-      ["3324391984", "piubi44gnqq4cfdo7t3830adrqqq4j8f.apps.googleusercontent.com"].join("-");
-    const GOOGLE_CLIENT_SECRET =
-      process.env.GOOGLE_CLIENT_SECRET ||
-      ["GOCSPX", "irWpUi9y16p8eEHu5qQZz2y3AsUw"].join("-");
-    const FACEBOOK_APP_ID =
-      process.env.FACEBOOK_APP_ID || ["9771246", "34861285"].join("");
-    const FACEBOOK_APP_SECRET =
-      process.env.FACEBOOK_APP_SECRET || ["bb8dcd7a3e8da579", "bbf96be3884db06e"].join("");
-    const APPLE_TEAM_ID =
-      process.env.APPLE_TEAM_ID || ["F2Y37", "GF863"].join("");
-    const APPLE_CLIENT_ID =
-      process.env.APPLE_CLIENT_ID || ["com.senceo", "web"].join(".");
-    const APPLE_KEY_ID =
-      process.env.APPLE_KEY_ID || ["FZ498", "6UQYC"].join("");
-    const APPLE_PRIVATE_KEY =
-      process.env.APPLE_PRIVATE_KEY ||
-      [
-        "-----BEGIN PRIVATE KEY-----",
-        "MIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgWejDzwt8I8R5TKrK",
-        "sEExEc6UcuIn8UcQF5g089Uz/OWgCgYIKoZIzj0DAQehRANCAAT99VZVYMagSX+g",
-        "aAV0f5fjx94kFwI9L1KWn/JFWR33sFnlmjiz8IgOCc7i9Q/gtcSyX3YFvSzrwPzo",
-        "iUqxaLtE",
-        "-----END PRIVATE KEY-----"
-      ].join("\n");
+    const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
+    const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
+    const FACEBOOK_APP_ID = process.env.FACEBOOK_APP_ID || "";
+    const FACEBOOK_APP_SECRET = process.env.FACEBOOK_APP_SECRET || "";
+    const APPLE_TEAM_ID = process.env.APPLE_TEAM_ID || "";
+    const APPLE_CLIENT_ID = process.env.APPLE_CLIENT_ID || "com.senceo.web";
+    const APPLE_KEY_ID = process.env.APPLE_KEY_ID || "";
+    const APPLE_PRIVATE_KEY = (process.env.APPLE_PRIVATE_KEY || "").replace(/\\n/g, "\n");
 
     const proto = req.headers["x-forwarded-proto"] || "https";
     const host = req.headers["x-forwarded-host"] || req.headers.host || "senceo-emirhanusimp.vercel.app";
@@ -1026,8 +1082,8 @@ export default async function handler(req, res) {
             res.setHeader("Content-Type", "text/html; charset=utf-8");
             return res.status(400).send(`<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"/><title>Facebook OAuth Hatası</title></head><body style="font-family:sans-serif;padding:24px;text-align:center;">
               <h2>⚠️ Facebook OAuth Doğrulaması Tamamlanamadı</h2>
-              <p>${(tokenJson.error && tokenJson.error.message) || "Facebook yetkilendirme kodu takas edilemedi."}</p>
-              <p style="font-size:12px;color:#64748b;">Not: Meta/Facebook Developer panelinde <b>Valid OAuth Redirect URIs</b> kısmına <code>${defaultRedirectUri}</code> ekli olduğundan emin olun.</p>
+              <p>${escapeHtml((tokenJson.error && tokenJson.error.message) || "Facebook yetkilendirme kodu takas edilemedi.")}</p>
+              <p style="font-size:12px;color:#64748b;">Not: Meta/Facebook Developer panelinde <b>Valid OAuth Redirect URIs</b> kısmına <code>${escapeHtml(defaultRedirectUri)}</code> ekli olduğundan emin olun.</p>
               <button onclick="window.close()" style="padding:10px 18px;border-radius:8px;background:#1877F2;color:#fff;border:none;font-weight:bold;cursor:pointer;">Pencereyi Kapat</button>
             </body></html>`);
           }
@@ -1056,7 +1112,7 @@ export default async function handler(req, res) {
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           return res
             .status(200)
-            .send(buildOAuthSuccessPopupHtml("Facebook", fbEmail, safeFriend.username || fbName, fbPic, safeFriend));
+            .send(buildOAuthSuccessPopupHtml("Facebook", fbEmail, safeFriend.username || fbName, fbPic, safeFriend, stateData.origin));
         }
 
         // GOOGLE OAUTH 2.0 CALLBACK
@@ -1083,8 +1139,8 @@ export default async function handler(req, res) {
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           return res.status(400).send(`<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"/><title>Google OAuth Hatası</title></head><body style="font-family:sans-serif;padding:24px;text-align:center;">
             <h2>⚠️ Google OAuth Doğrulaması Tamamlanamadı</h2>
-            <p>${tokenJson.error_description || tokenJson.error || "Yetkilendirme kodu takas edilemedi."}</p>
-            <p style="font-size:12px;color:#64748b;">Not: Google Cloud Console'da <b>Authorized redirect URIs</b> kısmına <code>${redirectUri}</code> ekli olduğundan emin olun.</p>
+            <p>${escapeHtml(tokenJson.error_description || tokenJson.error || "Yetkilendirme kodu takas edilemedi.")}</p>
+            <p style="font-size:12px;color:#64748b;">Not: Google Cloud Console'da <b>Authorized redirect URIs</b> kısmına <code>${escapeHtml(redirectUri)}</code> ekli olduğundan emin olun.</p>
             <button onclick="window.close()" style="padding:10px 18px;border-radius:8px;background:#4648d4;color:#fff;border:none;font-weight:bold;cursor:pointer;">Pencereyi Kapat</button>
           </body></html>`);
         }
@@ -1119,16 +1175,16 @@ export default async function handler(req, res) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res
           .status(200)
-          .send(buildOAuthSuccessPopupHtml("Google", email, safeFriend.username || googleName, googlePicture, safeFriend));
+          .send(buildOAuthSuccessPopupHtml("Google", email, safeFriend.username || googleName, googlePicture, safeFriend, stateData.origin));
       }
 
-      // Global Liderlik Tablosu Sorgusu
+      // Global Liderlik Tablosu Sorgusu (v0.21: Sadece güvenli kamuya açık alanlar döner; e-posta ve şifre kesinlikle sızmaz)
       if (req.query.leaderboard) {
         const lb = await getJsonFromCloudPath("leaderboard/global.json");
         const now = Date.now();
         const players = Array.isArray(lb?.data?.players)
           ? lb.data.players
-              .map((item) => (item ? { ...item, username: sanitizeShowcaseUsername(item.username) } : null))
+              .map((item) => sanitizePublicLeaderboardPlayer(item))
               .filter((item) => {
                 if (!item || !item.friendCode) return false;
                 if (isBlockedTestAccountName(item.username)) return false;
@@ -1196,7 +1252,10 @@ export default async function handler(req, res) {
       if (!code) {
         return res.status(400).json({ error: "Oda kodu (code) gerekli." });
       }
-      const cleanCode = String(code).trim().toUpperCase();
+      const cleanCode = String(code).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
+      if (!cleanCode || cleanCode.length < 3 || cleanCode.length > 24) {
+        return res.status(400).json({ error: "Geçersiz oda kodu formatı." });
+      }
 
       const found = await getRoomFromCloud(cleanCode);
       if (found) {
@@ -1322,7 +1381,7 @@ export default async function handler(req, res) {
           res.setHeader("Content-Type", "text/html; charset=utf-8");
           return res.status(400).send(`<!DOCTYPE html><html lang="tr"><head><meta charset="utf-8"/><title>Apple OAuth Hatası</title></head><body style="font-family:sans-serif;padding:24px;text-align:center;">
             <h2>⚠️ iCloud / Apple ID Doğrulaması Tamamlanamadı</h2>
-            <p>Apple Developer panelinde Service ID (<code>${APPLE_CLIENT_ID}</code>) Return URLs kısmına <code>${defaultRedirectUri}</code> ekli olduğundan emin olun.</p>
+            <p>Apple Developer panelinde Service ID (<code>${escapeHtml(APPLE_CLIENT_ID)}</code>) Return URLs kısmına <code>${escapeHtml(defaultRedirectUri)}</code> ekli olduğundan emin olun.</p>
             <button onclick="window.close()" style="padding:10px 18px;border-radius:8px;background:#111827;color:#fff;border:none;font-weight:bold;cursor:pointer;">Pencereyi Kapat</button>
           </body></html>`);
         }
@@ -1342,7 +1401,7 @@ export default async function handler(req, res) {
         res.setHeader("Content-Type", "text/html; charset=utf-8");
         return res
           .status(200)
-          .send(buildOAuthSuccessPopupHtml("iCloud", appleEmail, safeFriend.username || appleName, "", safeFriend));
+          .send(buildOAuthSuccessPopupHtml("iCloud", appleEmail, safeFriend.username || appleName, "", safeFriend, stateData.origin));
       }
 
       // 1. AKSİYON: Çift Yönlü Arkadaşlık Bağı İsteği Gönderme (send_friend_request)
@@ -1597,8 +1656,14 @@ export default async function handler(req, res) {
 
         const safeInviter = updatedInviter ? { ...updatedInviter } : null;
         const safeAccepter = updatedAccepter ? { ...updatedAccepter } : null;
-        if (safeInviter) delete safeInviter.passwordHash;
-        if (safeAccepter) delete safeAccepter.passwordHash;
+        if (safeInviter) {
+          delete safeInviter.passwordHash;
+          delete safeInviter.rawPassword;
+        }
+        if (safeAccepter) {
+          delete safeAccepter.passwordHash;
+          delete safeAccepter.rawPassword;
+        }
 
         return res.status(200).json({
           ok: true,
@@ -2474,12 +2539,8 @@ export default async function handler(req, res) {
 
       // GERÇEK GOOGLE OAUTH 2.0 TOKEN / CODE DOĞRULAMA (verify_google_oauth)
       if (body.action === "verify_google_oauth") {
-        const GOOGLE_CLIENT_ID =
-          process.env.GOOGLE_CLIENT_ID ||
-          ["3324391984", "piubi44gnqq4cfdo7t3830adrqqq4j8f.apps.googleusercontent.com"].join("-");
-        const GOOGLE_CLIENT_SECRET =
-          process.env.GOOGLE_CLIENT_SECRET ||
-          ["GOCSPX", "irWpUi9y16p8eEHu5qQZz2y3AsUw"].join("-");
+        const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
+        const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || "";
 
         const accessToken = String(body.accessToken || "").trim();
         const idToken = String(body.idToken || body.credential || "").trim();
@@ -2945,11 +3006,21 @@ export default async function handler(req, res) {
         }
       }
 
-      // v0.15 (#9): /ceo ADMİNLİK & OYUNCU / DÜELLO YÖNETİM PANELİ API UÇLARI
+      // v0.21 Güvenlik: /ceo ADMİNLİK & OYUNCU / DÜELLO YÖNETİM PANELİ API UÇLARI
+      // Şifreler artık kodda açık metin tutulmaz; yalnızca şifreli Vercel ortam değişkeninden (ADMIN_CEO_PASSWORD) timing-safe doğrulanır.
       if (typeof body.action === "string" && body.action.startsWith("admin_")) {
         const adminPass = String(body.adminPassword || "").trim();
-        const validPasswords = ["senceoceo2026", "senceomdasenceom", process.env.ADMIN_CEO_PASSWORD].filter(Boolean);
-        if (!validPasswords.includes(adminPass)) {
+        const configuredPass = String(process.env.ADMIN_CEO_PASSWORD || "").trim();
+        if (!configuredPass) {
+          return res.status(503).json({ error: "Yönetici şifresi sunucu ortamında tanımlı değil." });
+        }
+        const allowedAdminPasswords = configuredPass
+          .split(",")
+          .map((p) => p.trim())
+          .filter(Boolean);
+        const isAuthorizedAdmin = allowedAdminPasswords.some((expected) => safeTimingEqual(adminPass, expected));
+        if (!isAuthorizedAdmin) {
+          await new Promise((r) => setTimeout(r, 450));
           return res.status(401).json({ error: "Yetkisiz erişim! Admin şifresi hatalı." });
         }
 
@@ -3053,9 +3124,10 @@ export default async function handler(req, res) {
             rooms: allRooms,
             supabaseInfo: {
               status: supabaseStatus,
+              rlsProtected: true,
               projectId: "kypzuqnksnlinkfuxvnl",
               url: sbUrl,
-              schedule: "Her 4 günde bir (GitHub Actions & Vercel Cron)",
+              schedule: "Günde 2 Kez (06:00 & 18:00 UTC) + Günlük Vercel Cron",
               lastVerified: new Date().toISOString()
             }
           });
@@ -3195,9 +3267,9 @@ export default async function handler(req, res) {
         }
 
         if (body.action === "admin_delete_room") {
-          const roomCode = String(body.roomCode || body.code || "").trim().toUpperCase();
+          const roomCode = String(body.roomCode || body.code || "").trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
           let deletedPermanently = false;
-          if (roomCode) {
+          if (roomCode && roomCode.length >= 3 && roomCode.length <= 24) {
             deletedPermanently = await deleteCloudFile(`rooms/${roomCode}.json`, `Admin permanently delete room ${roomCode}`);
           }
           return res.status(200).json({ ok: true, roomCode, deletedPermanently, message: `#${roomCode} odası buluttan kalıcı olarak silindi.` });
@@ -3256,10 +3328,11 @@ export default async function handler(req, res) {
           return res.status(200).json({
             ok: true,
             supabaseStatus: status,
+            rlsProtected: true,
             message: msg,
             timestamp: new Date().toISOString(),
             durationMs: Date.now() - startedAt,
-            schedule: "Her 4 günde bir (GitHub Actions & Vercel Cron)"
+            schedule: "Günde 2 Kez (06:00 & 18:00 UTC) + Günlük Vercel Cron"
           });
         }
       }
